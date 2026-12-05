@@ -18,7 +18,14 @@ struct superblock {
   uint nlog;       // Number of log blocks
   uint logstart;   // Block number of first log block
   uint inodestart; // Block number of first inode block
-  uint bmapstart;  // Block number of first free map block
+#ifdef SNU
+  uint nfat;         // Number of FAT blocks
+  uint fatstart;     // Block number of first FAT block
+  uint freehead;     // Head of the free block list
+  uint freeblks;     // Number of free data blocks
+#else
+  uint bmapstart;    // Block number of first free map block — Not needed for PA5
+#endif
 };
 
 #ifdef SNU
@@ -46,8 +53,16 @@ struct dinode {
   short minor;             // Minor device number (T_DEVICE only)
   short nlink;             // Number of links to inode in file system
   uint size;               // Size of file (bytes)
-  uint addrs[NDIRECT + 1]; // Data block addresses
+#ifdef SNU
+  uint startblk;        // First block number
+#else
+  uint addrs[NDIRECT+1];   // Data block addresses — Not needed for PA5
+#endif
 };
+
+#ifdef SNU
+#define FBLOCK(b, sb) ((b) / FATPB + (sb).fatstart) // b 번째 fat이 속한 block 번호
+#endif
 
 // Inodes per block.
 #define IPB (BSIZE / sizeof(struct dinode))

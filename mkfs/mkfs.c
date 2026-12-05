@@ -25,7 +25,12 @@
 // Disk layout:
 // [ boot block | sb block | log | inode blocks | free bit map | data blocks ]
 
+#ifdef SNU
+int nfat = (FSSIZE + FATPB - 1) / FATPB;
+ushort fat[NFATMAX * FATPB];
+#else
 int nbitmap = FSSIZE / BPB + 1;
+#endif
 int ninodeblocks = NINODES / IPB + 1;
 int nlog = LOGBLOCKS + 1; // Header followed by LOGBLOCKS data blocks.
 int nmeta;   // Number of meta blocks (boot, sb, nlog, inode, bitmap)
@@ -93,21 +98,46 @@ main(int argc, char *argv[])
     die(argv[1]);
 
   // 1 fs block = 1 disk sector
+  #ifdef SNU
+  nmeta = 2 + nlog + nfat + ninodeblocks;
+  nblocks = FSSIZE - nmeta;
+  #else
   nmeta = 2 + nlog + ninodeblocks + nbitmap;
   nblocks = FSSIZE - nmeta;
+  #endif
 
+  #ifdef SNU
+  sb.magic = xint(FSMAGIC_DEFAT);
+  sb.inodestart = xint(2 + nlog + nfat);
+  sb.nfat = xint(nfat);
+  sb.fatstart = xint(2 + nlog);
+  #else
   sb.magic = FSMAGIC;
+  sb.inodestart = xint(2 + nlog);
+  sb.bmapstart = xint(2 + nlog + ninodeblocks);
+  #endif
   sb.size = xint(FSSIZE);
   sb.nblocks = xint(nblocks);
   sb.ninodes = xint(NINODES);
   sb.nlog = xint(nlog);
   sb.logstart = xint(2);
-  sb.inodestart = xint(2 + nlog);
-  sb.bmapstart = xint(2 + nlog + ninodeblocks);
 
+  #ifdef SNU
+  printf(
+    "nmeta %d (log %d, FAT %d, inode %d) data %d total %d\n",
+    nmeta, nlog, nfat, ninodeblocks, nblocks, FSSIZE);
+  #else
   printf(
     "nmeta %d (boot, super, log blocks %u, inode blocks %u, bitmap blocks %u) blocks %d total %d\n",
     nmeta, nlog, ninodeblocks, nbitmap, nblocks, FSSIZE);
+  #endif
+
+  #ifdef SNU
+  assert(FSSIZE <= FSSIZE_MAX);
+  assert(nmeta < FSSIZE);
+  for (i = 0; i < nmeta; i++)
+    fat[i] = FAT_RSVD;
+  #endif
 
   freeblock = nmeta; // the first free block that we can allocate
 
@@ -154,6 +184,7 @@ main(int argc, char *argv[])
     assert(strlen(shortname) <= DIRSIZ);
 
     inum = ialloc(T_FILE);
+    assert(inum < NINODES);
 
     bzero(&de, sizeof(de));
     de.inum = xshort(inum);
@@ -169,7 +200,7 @@ main(int argc, char *argv[])
   // fix size of root inode dir
   rinode(rootino, &din);
   off = xint(din.size);
-  off = ((off / BSIZE) + 1) * BSIZE;
+  off = ((off + BSIZE - 1) / BSIZE) * BSIZE;
   din.size = xint(off);
   winode(rootino, &din);
 
@@ -239,7 +270,39 @@ ialloc(ushort type)
 
 void
 balloc(int used)
-{
+{ //최초에 balloc(freeblock) 실행
+  #ifdef SNU
+  /*
+  [0, nmeta)       : 예약된 메타데이터
+  [nmeta, used)    : 파일에 할당한 데이터 블록
+  [used, FSSIZE)   : 남은 데이터 블록
+  */
+
+  ushort buf[FATPB]; //1개의 block에 들어갈 fat entry 개수 = 512개
+  assert(used >= nmeta && used <= FSSIZE);
+
+  // 1. 남은 블록들을 오름차순 free list로 연결
+  for (uint b = used; b < FSSIZE; b++) {
+    fat[b] = (b + 1 < FSSIZE) ? b + 1 : FAT_EOC;
+  }
+
+  // 2. free list의 시작과 길이를 설정한다.
+  sb.freehead = xint(used<FSSIZE ? used : FAT_EOC);
+  sb.freeblks = xint(FSSIZE - used);
+
+  // 3. FAT를 블록 단위로 디스크에 기록한다.
+  for (int i = 0; i<nfat;i++) { //nfat은 fat을 기록할 block 개수
+    for (uint j = 0;j<FATPB; j++) {
+      buf[j] = xshort(fat[i*FATPB + j]);
+    }
+    wsect(xint(sb.fatstart) + i, buf); //wsect(블록 번호, 데이터 pointer) -> 원하는 블록에 데이터를 쓴다
+  }
+
+  // 4. 최종 freehead/freeblks를 반영한 superblock을 기록한다.
+  memset(buf, 0, sizeof(buf)); //buf를 다시 0으로 초기화
+  memmove(buf, &sb, sizeof(sb)); //sb의 데이터를 buf로 이동 (sb가 44byte라 1024byte 맞추려)
+  wsect(1, buf); //superblock 위치에 적기
+  #else
   uchar buf[BSIZE];
   int i;
 
@@ -251,6 +314,7 @@ balloc(int used)
   }
   printf("balloc: write bitmap block at sector %d\n", sb.bmapstart);
   wsect(sb.bmapstart, buf);
+  #endif
 }
 
 #define min(a, b) ((a) < (b) ? (a) : (b))
@@ -262,7 +326,9 @@ iappend(uint inum, void *xp, int n)
   uint fbn, off, n1;
   struct dinode din;
   char buf[BSIZE];
-  uint indirect[NINDIRECT];
+  #ifndef SNU
+  uint indirect[NINDIRECT]; //기존 경우만
+  #endif
   uint x;
 
   rinode(inum, &din);
@@ -270,7 +336,33 @@ iappend(uint inum, void *xp, int n)
   // printf("append inum %d at off %d sz %d\n", inum, off, n);
   while (n > 0) {
     fbn = off / BSIZE;
-    assert(fbn < MAXFILE);
+
+    #ifdef SNU
+    uint prev = 0;
+    x = xint(din.startblk); // start block 번호
+
+    for (uint j = 0; j < fbn; j++) { //fbn 번째 block까지 이동
+      assert(x != FAT_EOC);
+      prev = x;
+      x = fat[x];
+    }
+
+    if (x == FAT_EOC) {
+      assert(freeblock < FSSIZE);
+
+      x = freeblock++;
+      fat[x] = FAT_EOC;
+
+      if(prev == 0) { // 지금 넣는 게 첫 block이면
+        din.startblk = xint(x);
+      } else { // 아니면 앞 block에 연결
+        fat[prev] = x;
+      } 
+    }
+
+    #else
+    assert(fbn < MAXFILE); // deFAT은 maxfile없다
+
     if (fbn < NDIRECT) {
       if (xint(din.addrs[fbn]) == 0) {
         din.addrs[fbn] = xint(freeblock++);
@@ -287,6 +379,8 @@ iappend(uint inum, void *xp, int n)
       }
       x = xint(indirect[fbn - NDIRECT]);
     }
+    #endif
+
     n1 = min(n, (fbn + 1) * BSIZE - off);
     rsect(x, buf);
     bcopy(p, buf + off - (fbn * BSIZE), n1);

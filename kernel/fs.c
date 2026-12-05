@@ -25,6 +25,17 @@
 // there should be one superblock per disk device, but we run with
 // only one device
 struct superblock sb;
+#ifdef SNU
+static struct sleeplock fatlock; // block 할당, 해제시 사용할 lock
+/*
+fatlock 획득
+  → freehead 확인
+  → FAT 연결 변경
+  → freehead와 freeblks 변경
+  → superblock 기록 요청
+fatlock 해제
+*/
+#endif
 
 // Read the super block.
 static void
@@ -42,9 +53,15 @@ void
 fsinit(int dev)
 {
   readsb(dev, &sb);
+  #ifdef SNU
   if (sb.magic != FSMAGIC_DEFAT)
     panic("invalid file system");
+  #else
+  if (sb.magic != FSMAGIC)
+    panic("invalid file system");
+  #endif
   initlog(dev, &sb);
+  readsb(dev, &sb);
   ireclaim(dev);
 }
 
@@ -61,12 +78,80 @@ bzero(int dev, int bno)
 }
 
 // Blocks.
+#ifdef SNU
+// FAT[b]를 읽는다.
+static uint
+fatget(uint dev, uint b)
+{
+  struct buf *bp = bread(dev, FBLOCK(b, sb)); // fat block을 읽어온다 (1024byte)
+  ushort *entries = (ushort *)bp->data; //16 bit 데이터 한 개씩 포인터로 보겠다
+  uint next = entries[b % FATPB]; // 600 // 512 = 88 -> 2번쨰 fat block에서 88번째 entry
+
+  brelse(bp); // release locked buffer
+  return next;
+}
+
+// FAT[b]를 next로 바꾼다.
+// 호출자는 begin_op()/end_op() 안에 있어야 한다.
+static void
+fatset(uint dev, uint b, uint next)
+{
+  struct buf *bp = bread(dev, FBLOCK(b, sb));
+  ushort *entries = (ushort *)bp->data;
+
+  if (entries[b % FATPB] != next) {
+    entries[b % FATPB] = next;
+    log_write(bp);
+  }
+
+  brelse(bp);
+}
+
+// 변경된 superblock을 log에 기록한다.
+static void
+writesb(uint dev)
+{
+  struct buf *bp = bread(dev, 1); // superblock 읽는다
+
+  memmove(bp->data, &sb, sizeof(sb));
+  log_write(bp);
+
+  brelse(bp);
+}
+#endif
 
 // Allocate a zeroed disk block.
 // returns 0 if out of disk space.
 static uint
 balloc(uint dev)
 {
+#ifdef SNU
+  uint b;
+  
+  acquiresleep(&fatlock);
+
+  b = sb.freehead;
+  if (b == FAT_EOC) { // 남은 freeblk이 없다
+    releasesleep(&fatlock);
+    return 0;
+  }
+
+  //free list의 첫 block이 가리키는 걸 freehead로 재설정 -> 원래 첫 block 분리
+  sb.freehead = fatget(dev, b);
+
+  //분리한 block을 단독 체인
+  fatset(dev, b, FAT_EOC);
+
+  sb.freeblks--;
+  writesb(dev);
+
+  releasesleep(&fatlock);
+
+  // 이전 파일의 데이터가 남지 않도록 초기화한 후 return한다.
+  bzero(dev, b);
+  return b;
+
+#else
   int b, bi, m;
   struct buf *bp;
 
@@ -87,12 +172,28 @@ balloc(uint dev)
   }
   printk("balloc: out of blocks\n");
   return 0;
+#endif
 }
 
 // Free a disk block.
 static void
 bfree(int dev, uint b)
 {
+  #ifdef SNU
+  // 데이터 영역의 블록만 해제할 수 있다.
+  if (b < sb.size - sb.nblocks || b >= sb.size)
+    panic("bfree: invalid block");
+  
+  acquiresleep(&fatlock);
+
+  fatset(dev, b, sb.freehead); // 반환할 블록이 기존 free list의 머리를 가리키게 한다.
+  sb.freehead = b;
+  sb.freeblks++;
+
+  writesb(dev);
+  releasesleep(&fatlock);
+
+  #else
   struct buf *bp;
   int bi, m;
 
@@ -104,6 +205,7 @@ bfree(int dev, uint b)
   bp->data[bi / 8] &= ~m;
   log_write(bp);
   brelse(bp);
+  #endif
 }
 
 // Inodes.
@@ -186,6 +288,9 @@ iinit()
   int i = 0;
 
   initlock(&itable.lock, "itable");
+  #ifdef SNU
+  initsleeplock(&fatlock, "fat");
+  #endif
   for (i = 0; i < NINODE; i++) {
     initsleeplock(&itable.inode[i].lock, "inode");
   }
@@ -237,7 +342,11 @@ iupdate(struct inode *ip)
   dip->minor = ip->minor;
   dip->nlink = ip->nlink;
   dip->size = ip->size;
+#ifdef SNU
+  dip->startblk = ip->startblk;
+#else
   memmove(dip->addrs, ip->addrs, sizeof(ip->addrs));
+#endif
   log_write(bp);
   brelse(bp);
 }
@@ -310,7 +419,11 @@ ilock(struct inode *ip)
     ip->minor = dip->minor;
     ip->nlink = dip->nlink;
     ip->size = dip->size;
+  #ifdef SNU
+    ip->startblk = dip->startblk;
+  #else
     memmove(ip->addrs, dip->addrs, sizeof(ip->addrs));
+  #endif
     brelse(bp);
     ip->valid = 1;
     if (ip->type == 0)
@@ -419,7 +532,34 @@ ireclaim(int dev)
 // returns 0 if out of disk space.
 static uint
 bmap(struct inode *ip, uint bn)
-{
+{ //파일의 bn번째 블록 번호를 반환하고, 필요한 블록이 없으면 할당하는 함수
+  #ifdef SNU
+  if (bn >= sb.nblocks) return 0;
+
+  uint addr = ip->startblk;
+
+  if (addr == FAT_EOC) { //빈 파일
+    addr = balloc(ip->dev); // 새 블록 할당
+    if (addr == 0) return 0;
+
+    ip->startblk = addr;
+  }
+
+  // 첫 블록에서 bn번 이동한다.
+  for (uint i = 0; i < bn; i++) {
+    uint next = fatget(ip->dev, addr); //FAT[b]를 읽는다.
+
+    if(next == FAT_EOC) { // 체인이 끝났으면 새 블록을 연결한다.
+      next = balloc(ip->dev);
+      if (next == 0) return 0; //alloc 실패
+      fatset(ip->dev, addr, next);
+    }
+    addr = next;
+  }
+
+  return addr;
+
+  #else
   uint addr, *a;
   struct buf *bp;
 
@@ -456,13 +596,26 @@ bmap(struct inode *ip, uint bn)
   }
 
   panic("bmap: out of range");
+  #endif
 }
 
 // Truncate inode (discard contents).
 // Caller must hold ip->lock.
 void
 itrunc(struct inode *ip)
-{
+{ //discard contents
+  #ifdef SNU
+  uint b = ip->startblk;
+
+  while (b != FAT_EOC) {
+    uint next = fatget(ip->dev, b);
+
+    bfree(ip->dev, b);
+    b = next;
+  }
+
+  ip->startblk = 0;
+  #else
   int i, j;
   struct buf *bp;
   uint *a;
@@ -485,7 +638,7 @@ itrunc(struct inode *ip)
     bfree(ip->dev, ip->addrs[NDIRECT]);
     ip->addrs[NDIRECT] = 0;
   }
-
+  #endif
   ip->size = 0;
   iupdate(ip);
 }
@@ -542,7 +695,57 @@ readi(struct inode *ip, int user_dst, uint64 dst, uint off, uint n)
 // there was an error of some kind.
 int
 writei(struct inode *ip, int user_src, uint64 src, uint off, uint n)
-{
+{ // src 메모리 주소에서 n 바이트씩 가져와 파일의 off 위치부터 쓴다
+#ifdef SNU
+
+  uint tot, m;
+  struct buf *bp;
+  char data[BSIZE];
+
+  if (off > ip->size || off + n < off) 
+    return -1;
+
+  // 파일 크기의 상한은 전체 데이터 영역이다.
+  if (off + n > sb.nblocks * BSIZE)
+    return -1;
+
+  for (tot = 0; tot < n; tot += m, off +=m, src +=m) {
+    // 아직 써야 할 바이트 수 vs 현재 파일 블록의 끝까지 남은 바이트 수
+    m = min(n-tot, BSIZE - off % BSIZE);
+
+    // 현재 파일에 할당된 블록 수와 비교한다.
+    uint blocks = (ip->size + BSIZE - 1) / BSIZE;
+    int newblock = off / BSIZE >= blocks;
+
+    // 새 블록은 data로 복사가 성공한 뒤에 할당한다.
+    if (newblock && either_copyin(data, user_src, src, m) == -1)
+      break;
+
+    uint addr = bmap(ip, off / BSIZE);
+    if (addr == 0) break;
+
+    bp = bread(ip->dev, addr);
+
+    if (newblock) {
+      memmove(bp->data + off % BSIZE, data, m);
+    } else if(either_copyin(bp->data + off % BSIZE, user_src, src, m) == -1) {
+      // 중간에 실패하면 앞에서 바꾼 일부 바이트를 log에 저장.
+      log_write(bp);
+      brelse(bp);
+      break;
+    }
+
+    log_write(bp);
+    brelse(bp);
+  }
+
+  if (off > ip->size)
+    ip->size = off;
+
+  iupdate(ip);
+  return tot;
+
+#else
   uint tot, m;
   struct buf *bp;
 
@@ -576,6 +779,7 @@ writei(struct inode *ip, int user_src, uint64 src, uint off, uint n)
   iupdate(ip);
 
   return tot;
+#endif
 }
 
 // Directories
@@ -748,10 +952,7 @@ fsfreeblks(void)
 {
 
   // TODO: return the number of free data blocks.
-
-
-
-  return 0;
+  return sb.freeblks;
 }
 
 
