@@ -949,9 +949,7 @@ nameiparent(char *path, char *name)
 // Number of free data blocks; reported by ^f on the console.
 uint
 fsfreeblks(void)
-{
-
-  // TODO: return the number of free data blocks.
+{ // TODO: return the number of free data blocks.
   return sb.freeblks;
 }
 
@@ -961,14 +959,297 @@ fsfreeblks(void)
 // Returns the number of blocks relocated, or -1 if the file system cannot be
 // defragmented. See Part 4 of the project specification for the full list of
 // conditions the result must satisfy.
+
+static struct {
+  ushort next[NFATMAX * FATPB]; // 현재 FAT[b]의 복사본 
+  ushort prev[FSSIZE_MAX];      // 같은 체인에서 b의 이전 블록. 체인 머리면 0
+  uint owner[FSSIZE_MAX];       // chain의 소유 inode 번호. free면 0, 아직 조사하지 않았으면 ~0U
+
+  ushort target[FSSIZE_MAX]; // 목표 슬롯 → 원래 블록 번호
+  ushort where[FSSIZE_MAX];  // 원래 블록 번호 → 현재 위치
+  ushort at[FSSIZE_MAX];     // 현재 위치 → 원래 블록 번호
+
+  char data[BSIZE];
+} df;
+
+static int
+defragscan(uint dev)
+{ // 모든 파일 체인과 free list를 조사해 owner[], prev[]를 채우는 함수
+  uint first = sb.size - sb.nblocks;
+  uint used = 0;
+
+  // 1. 디스크의 모든 할당된 inode를 조사한다.
+  for (uint inum = 1; inum < sb.ninodes; inum++) {
+    struct buf *bp = bread(dev, IBLOCK(inum, sb));
+    struct dinode din = *((struct dinode *)bp->data + inum % IPB);
+    brelse(bp);
+
+    if (din.type == 0) //inode가 사용되고 있지 않은 상태
+      continue;
+
+    if (din.size > sb.nblocks * BSIZE)
+      return -1;
+
+    uint prev = 0;
+    uint count = 0;
+
+    for (uint b = din.startblk; b != FAT_EOC; b = df.next[b]) { //inode가 가리키는 startblock 부터 block 순회
+      if (b < first || b >= sb.size || df.owner[b] != ~0U) return -1; // of.owner 이 처음에 0xff=~0U이므로 두 번 접근하면 안되니 오류 발생
+
+      df.owner[b] = inum;
+      df.prev[b] = prev;
+
+      prev = b;
+      count++;
+      used++; // 현재 사용중인 data block 수
+    }
+
+    if (count != (din.size + BSIZE - 1) / BSIZE) // block 개수 맞는지 검사
+      return -1;
+  }
+
+  // 2. free list를 조사한다.
+  uint prev = 0;
+  uint freecount = 0;
+
+  for (uint b = sb.freehead; b != FAT_EOC; b = df.next[b]) {
+    if (b < first || b >= sb.size || df.owner[b] != ~0U)
+      return -1;
+
+    df.owner[b] = 0;
+    df.prev[b] = prev;
+
+    prev = b;
+    freecount++;
+  }
+
+  if (freecount != sb.freeblks || used + freecount != sb.nblocks) // freeblock 개수 맞는지 + 전체 block 개수 맞는지 검사
+    return -1;
+
+  return used;
+}
+
+static int
+defragplan(uint dev, uint used)
+{
+  uint first = sb.size - sb.nblocks; // data block 시작 위치
+  uint n = 0;
+
+  // 아직 이동하지 않았으므로 원래 번호와 현재 위치가 같다.
+  for (uint b = first; b < sb.size; b++) {
+    df.where[b] = b;
+    df.at[b] = b;
+  }
+
+  for (uint inum = 1; inum < sb.ninodes; inum++) {
+    struct buf *bp = bread(dev, IBLOCK(inum, sb));
+    struct dinode din = *((struct dinode *)bp->data + inum % IPB);
+    brelse(bp);
+
+    if (din.type == 0) // 안 쓰는 inode
+      continue;
+
+    for (uint b = din.startblk; b != FAT_EOC; b = df.next[b]) {
+      if (n >= used) return -1;
+
+      df.target[n++] = b;
+    }
+  }
+
+  return n == used ? 0 : -1;
+}
+
+static uint 
+swapped(uint n, uint a, uint b)
+{
+  return n == a ? b : n == b ? a : n;
+}
+
+// 메모리 복사본과 실제 FAT를 함께 갱신한다.
+static void
+defragset(uint dev, uint b, uint next)
+{
+  df.next[b] = next;
+  fatset(dev, b, next);
+}
+
+// 파일 또는 free list의 시작 위치를 갱신한다.
+static void
+defraghead(uint dev, uint owner, uint head)
+{
+  if (owner == 0) { //freehead 바로 갱신
+    sb.freehead = head;
+    writesb(dev);
+  } else {
+    struct buf *bp = bread(dev, IBLOCK(owner, sb));
+    struct dinode *dip = (struct dinode *)bp->data + owner % IPB;
+
+    dip->startblk = head;
+    log_write(bp);
+    brelse(bp);
+  }
+}
+
+static void
+defragswap(uint dev, uint a, uint b)
+{ //a 와 b swap
+  if (a == b)
+    return;
+
+  // 변경 전 연결 정보를 모두 보관한다.
+  uint pa = df.prev[a], pb = df.prev[b];
+  uint na = df.next[a], nb = df.next[b];
+  uint oa = df.owner[a], ob = df.owner[b];
+
+  begin_op();
+
+  // 1. 데이터 이동
+  struct buf *src = bread(dev, a);
+  struct buf *dst = bread(dev, b);
+
+  memmove(df.data, src->data, BSIZE);
+
+  if (ob != 0) {
+    // b도 사용 중이면 그 데이터를 a로 옮긴다.
+    memmove(src->data, dst->data, BSIZE);
+    log_write(src);
+  }
+
+  memmove(dst->data, df.data, BSIZE);
+  log_write(dst);
+
+  brelse(src);
+  brelse(dst);
+
+  // 2. 교환한 두 블록의 다음 연결을 갱신한다.
+  defragset(dev, a, swapped(nb, a, b));
+  defragset(dev, b, swapped(na, a, b));
+
+  // 3. 두 블록을 가리키던 선행 연결 또는 체인 머리를 갱신한다.
+  if (pa == 0)
+    defraghead(dev, oa, b);
+  else if (pa != a && pa != b)
+    defragset(dev, pa, b);
+
+  if (pb == 0)
+    defraghead(dev, ob, a);
+  else if (pb != a && pb != b)
+    defragset(dev, pb, a);
+
+  // 4. 메모리의 역방향 연결과 소유자를 갱신한다.
+  df.prev[a] = swapped(pb, a, b);
+  df.prev[b] = swapped(pa, a, b);
+
+  if (na != 0 && na != a && na != b)
+    df.prev[na] = b;
+  if (nb != 0 && nb != a && nb != b)
+    df.prev[nb] = a;
+
+  df.owner[a] = ob;
+  df.owner[b] = oa;
+
+  // 5. 원래 블록 번호와 현재 위치의 대응을 갱신한다.
+  uint ida = df.at[a], idb = df.at[b];
+
+  df.at[a] = idb;
+  df.at[b] = ida;
+  df.where[ida] = b;
+  df.where[idb] = a;
+
+  end_op();
+
+}
+
+static void
+defragfreelist(uint dev, uint used)
+{ //사용 중인 블록을 앞쪽에 모두 배치하면, first + used부터 끝까지는 free 블록
+  uint start = sb.size - sb.nblocks + used;
+  uint head = start < sb.size ? start : FAT_EOC;
+
+  begin_op();
+
+  for (uint b = start; b < sb.size; b++) { // free list 연결해준다
+    uint next = b + 1 < sb.size ? b + 1 : FAT_EOC;
+
+    defragset(dev, b, next);
+    df.prev[b] = b == start ? 0 : b - 1;
+  }
+
+  if (sb.freehead != head) {
+    sb.freehead = head;
+    writesb(dev);
+  }
+
+  end_op();
+}
+
+static void
+defragrefresh(uint dev)
+{ // 메모리 inode 갱신 함수
+  for (struct inode *ip = itable.inode; ip < itable.inode + NINODE; ip++) {
+    acquire(&itable.lock);
+    int active = ip->ref > 0 && ip->dev == dev;
+    uint inum = ip->inum;
+    release(&itable.lock);
+
+    if (!active)
+      continue;
+
+    acquiresleep(&ip->lock);
+
+    if (ip->valid) {
+      struct buf *bp = bread(dev, IBLOCK(inum, sb));
+      struct dinode *dip = (struct dinode *)bp->data + inum % IPB;
+
+      ip->startblk = dip->startblk; // 메모리의 startblk 업데이트
+      brelse(bp);
+    }
+
+    releasesleep(&ip->lock);
+  } 
+}
+
 int
 defrag(void)
-{
+{ // TODO: return the number of blocks relocated.
 
-  // TODO: return the number of blocks relocated.
+  if (sb.size > FSSIZE_MAX || sb.nfat > NFATMAX) return -1;
 
+  memset(df.prev, 0, sizeof(df.prev));
+  memset(df.owner, 0xff, sizeof(df.owner)); 
 
+  for (uint i = 0; i < sb.nfat; i++) {
+    struct buf *bp = bread(ROOTDEV, sb.fatstart + i); //FAT block 읽어와서 df.next에 저장한다.
 
-  return -1;
+    memmove(&df.next[i * FATPB], bp->data, BSIZE);
+
+    brelse(bp);
+  }
+
+  int used = defragscan(ROOTDEV); // 현재 사용중인 data block 수
+  if (used < 0)
+    return -1;
+
+  if (defragplan(ROOTDEV, used) < 0)
+    return -1;
+
+  uint first = sb.size - sb.nblocks;
+  int moved = 0;
+
+  for (uint i = 0; i<(uint)used; i++) {
+    uint original = df.target[i];
+    uint dst = first + i;
+    uint src = df.where[original];
+
+    if (original != dst)
+      moved++;
+
+    if (src != dst) defragswap(ROOTDEV, src, dst);
+  }
+
+  defragfreelist(ROOTDEV, used);
+  defragrefresh(ROOTDEV);
+
+  return moved;
 }
 #endif
