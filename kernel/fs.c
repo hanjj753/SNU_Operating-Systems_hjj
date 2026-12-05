@@ -970,6 +970,9 @@ static struct {
   ushort at[FSSIZE_MAX];     // 현재 위치 → 원래 블록 번호
 
   char data[BSIZE];
+
+  uchar dirty[FSSIZE_MAX]; // 현재 트랜잭션에 예약한 home block
+  uint ndirty;            // 서로 다른 블록 수
 } df;
 
 static int
@@ -1091,6 +1094,46 @@ defraghead(uint dev, uint owner, uint head)
 }
 
 static void
+defragreserve(uint *blocks, uint n)
+{
+  uint extra = 0;
+
+  // 중복과 이미 예약된 블록을 제외한 추가 블록 수.
+  for (uint i = 0; i < n; i++) {
+    if (blocks[i] >= sb.size)
+      panic("defrag: invalid reservation");
+
+    uint j;
+    for (j = 0; j < i; j++) {
+      if (blocks[j] == blocks[i])
+        break;
+    }
+
+    if (j == i && !df.dirty[blocks[i]])
+      extra++;
+  }
+
+  // 교환을 시작하기 전에 기존 트랜잭션을 마친다.
+  if (df.ndirty + extra > MAXOPBLOCKS) {
+    end_op();
+    begin_op();
+
+    memset(df.dirty, 0, sizeof(df.dirty));
+    df.ndirty = 0;
+  }
+
+  for (uint i = 0; i < n; i++) {
+    if (!df.dirty[blocks[i]]) {
+      df.dirty[blocks[i]] = 1;
+      df.ndirty++;
+    }
+  }
+
+  if (df.ndirty > MAXOPBLOCKS)
+    panic("defrag: write budget");
+}
+
+static void
 defragswap(uint dev, uint a, uint b)
 { //a 와 b swap
   if (a == b)
@@ -1101,7 +1144,32 @@ defragswap(uint dev, uint a, uint b)
   uint na = df.next[a], nb = df.next[b];
   uint oa = df.owner[a], ob = df.owner[b];
 
-  begin_op();
+  uint blocks[6], n = 0;
+
+  // 실제로 기록할 데이터 블록.
+  blocks[n++] = b;
+  if (ob != 0)
+    blocks[n++] = a;
+
+  // 값이 달라지는 FAT 엔트리의 블록.
+  if (na != swapped(nb, a, b))
+    blocks[n++] = FBLOCK(a, sb);
+  if (nb != swapped(na, a, b))
+    blocks[n++] = FBLOCK(b, sb);
+
+  // a를 가리키던 선행 연결 또는 체인 머리.
+  if (pa == 0)
+    blocks[n++] = oa ? IBLOCK(oa, sb) : 1;
+  else if (pa != a && pa != b)
+    blocks[n++] = FBLOCK(pa, sb);
+
+  // b를 가리키던 선행 연결 또는 체인 머리.
+  if (pb == 0)
+    blocks[n++] = ob ? IBLOCK(ob, sb) : 1;
+  else if (pb != a && pb != b)
+    blocks[n++] = FBLOCK(pb, sb);
+
+  defragreserve(blocks, n);
 
   // 1. 데이터 이동
   struct buf *src = bread(dev, a);
@@ -1156,19 +1224,38 @@ defragswap(uint dev, uint a, uint b)
   df.where[ida] = b;
   df.where[idb] = a;
 
-  end_op();
-
 }
 
 static void
 defragfreelist(uint dev, uint used)
-{ //사용 중인 블록을 앞쪽에 모두 배치하면, first + used부터 끝까지는 free 블록
+{
   uint start = sb.size - sb.nblocks + used;
   uint head = start < sb.size ? start : FAT_EOC;
+  uint blocks[NFATMAX + 1];
+  uint n = 0;
+  uint last = ~0U;
 
-  begin_op();
+  // 변경할 FAT 블록들을 먼저 수집한다.
+  for (uint b = start; b < sb.size; b++) {
+    uint next = b + 1 < sb.size ? b + 1 : FAT_EOC;
 
-  for (uint b = start; b < sb.size; b++) { // free list 연결해준다
+    if (df.next[b] != next) {
+      uint fb = FBLOCK(b, sb);
+
+      // b가 증가하므로 같은 FAT 블록은 한 번만 추가된다.
+      if (fb != last) {
+        blocks[n++] = fb;
+        last = fb;
+      }
+    }
+  }
+
+  if (sb.freehead != head)
+    blocks[n++] = 1;
+
+  defragreserve(blocks, n);
+
+  for (uint b = start; b < sb.size; b++) {
     uint next = b + 1 < sb.size ? b + 1 : FAT_EOC;
 
     defragset(dev, b, next);
@@ -1179,8 +1266,6 @@ defragfreelist(uint dev, uint used)
     sb.freehead = head;
     writesb(dev);
   }
-
-  end_op();
 }
 
 static void
@@ -1236,7 +1321,11 @@ defrag(void)
   uint first = sb.size - sb.nblocks;
   int moved = 0;
 
-  for (uint i = 0; i<(uint)used; i++) {
+  memset(df.dirty, 0, sizeof(df.dirty));
+  df.ndirty = 0;
+  begin_op();
+
+  for (uint i = 0; i < (uint)used; i++) {
     uint original = df.target[i];
     uint dst = first + i;
     uint src = df.where[original];
@@ -1244,10 +1333,14 @@ defrag(void)
     if (original != dst)
       moved++;
 
-    if (src != dst) defragswap(ROOTDEV, src, dst);
+    if (src != dst)
+      defragswap(ROOTDEV, src, dst);
   }
 
   defragfreelist(ROOTDEV, used);
+
+  // 마지막 묶음을 커밋한 뒤 메모리 inode를 갱신한다.
+  end_op();
   defragrefresh(ROOTDEV);
 
   return moved;
